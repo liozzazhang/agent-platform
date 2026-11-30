@@ -1,0 +1,92 @@
+defineScene(({ L }) => ({
+  duration: 10.5,
+  hold: 2.5,
+  title: L('Agent Platform 三层架构', 'Agent Platform: Three-Layer Architecture'),
+  subtitle: L(
+    '集中管理大模型配额与成本，统一规范自定义 Agent 的开发与运行',
+    'Centralized LLM quota and cost, plus one standard way to build and run custom agents',
+  ),
+
+  bands: [
+    { x: 226, y: 88, w: 728, h: 112, color: 'user', label: L('终端用户层', 'END-USER LAYER'), at: 0.2 },
+    { x: 226, y: 214, w: 362, h: 174, color: 'agent', label: L('Agent 管理层', 'AGENT MANAGEMENT'), at: 1.4 },
+    { x: 600, y: 214, w: 354, h: 174, color: 'runtime', label: L('运行时', 'RUNTIME'), at: 2.6 },
+    { x: 226, y: 402, w: 728, h: 114, color: 'platform', label: L('平台能力层', 'PLATFORM CAPABILITIES'), at: 3.6 },
+  ],
+
+  nodes: [
+    { id: 'chat', x: 242, y: 122, w: 220, h: 62, color: 'user', icon: 'chat', at: 0.4, highlight: [[5.5, 6.7]],
+      title: L('Web 对话 & CLI', 'Chat UI & CLI'), sub: L('会话 · 流式输出', 'Sessions · streaming') },
+    { id: 'conn', x: 482, y: 122, w: 220, h: 62, color: 'user', icon: 'key', at: 0.55, highlight: [[7.0, 8.0]],
+      title: L('连接管理', 'Connections'), sub: L('统一格式 · 凭证托管', 'One schema · vaulted secrets') },
+    { id: 'approval', x: 722, y: 122, w: 220, h: 62, color: 'user', icon: 'shield', at: 0.7,
+      title: L('对话内审批', 'In-chat approvals'), sub: L('写操作 · 预算不足', 'Writes · budget prompts') },
+
+    { id: 'manifest', x: 240, y: 248, w: 164, h: 58, color: 'agent', icon: 'file', at: 1.6, highlight: [[5.3, 6.1]],
+      title: 'Manifest', sub: L('声明需求与上限', 'Needs & limits') },
+    { id: 'connectors', x: 412, y: 248, w: 164, h: 58, color: 'agent', icon: 'layers', at: 1.75,
+      title: L('连接器目录', 'Connectors'), sub: L('统一 schema', 'One schema') },
+    { id: 'review', x: 240, y: 318, w: 164, h: 58, color: 'agent', icon: 'flask', at: 1.9,
+      title: L('审核 & 评测', 'Evals'), sub: L('发布门禁', 'Review · release gate') },
+    { id: 'release', x: 412, y: 318, w: 164, h: 58, color: 'agent', icon: 'rocket', at: 2.05, highlight: [[5.8, 6.7]],
+      title: L('发布 & 回滚', 'Release'), sub: L('按版本隔离', 'Per-version queues') },
+
+    { id: 'temporal', x: 614, y: 258, w: 156, h: 80, color: 'runtime', icon: 'cpu', at: 2.8, highlight: [[6.4, 8.4]],
+      title: 'Agent Worker', sub: L('持久化执行<br>可恢复', 'Durable,<br>resumable') },
+    { id: 'toolgw', x: 786, y: 258, w: 156, h: 80, color: 'runtime', icon: 'route', at: 2.95, highlight: [[6.9, 8.1]],
+      title: L('工具网关', 'Tool gateway'), sub: L('权限取交集<br>注入凭证', 'Authz check,<br>injects secrets') },
+
+    { id: 'obs', x: 242, y: 438, w: 220, h: 62, color: 'platform', icon: 'activity', at: 3.8, highlight: [[8.2, 10.2]],
+      title: L('日志 · 监控 · 事件', 'Observability'), sub: L('OTel GenAI · CloudEvents', 'Logs · metrics · events') },
+    { id: 'quota', x: 482, y: 438, w: 220, h: 62, color: 'platform', icon: 'gauge', at: 3.95, highlight: [[7.0, 8.3]],
+      title: L('配额 & SSO', 'Quota & SSO'), sub: L('团队 · 成员 · 组', 'Team · member · group') },
+    { id: 'modelgw', x: 722, y: 438, w: 220, h: 62, color: 'platform', icon: 'coins', at: 4.1, highlight: [[6.9, 8.3]],
+      title: L('模型网关 & 计费', 'Model gateway'), sub: L('价目卡 · 用量事件', 'Billing · rate cards') },
+
+    { id: 'oncall', x: 36, y: 104, w: 168, h: 58, color: 'user', icon: 'user', at: 4.4,
+      title: L('值班员', 'On-call'), sub: 'Web · CLI' },
+    { id: 'alerting', x: 36, y: 172, w: 168, h: 54, color: 'ext', icon: 'bell', at: 4.5,
+      title: L('告警系统', 'Alerting'), sub: L('触发只读诊断', 'Read-only triggers') },
+    { id: 'developer', x: 36, y: 276, w: 168, h: 58, color: 'agent', icon: 'code', at: 4.6,
+      title: L('Agent 开发者', 'Developer'), sub: L('代码 · 评测', 'Agent code · evals') },
+    { id: 'ops', x: 994, y: 262, w: 170, h: 72, color: 'ext', icon: 'server', at: 4.5,
+      title: L('运维系统', 'Ops systems'), sub: 'Kubernetes · Prometheus · Argo' },
+    { id: 'llm', x: 994, y: 433, w: 170, h: 68, color: 'ext', icon: 'cloud', at: 4.6,
+      title: L('大模型供应商', 'LLM providers'), sub: L('外部 · 内部模型', 'External · internal') },
+  ],
+
+  edges: [
+    { id: 'oncall', points: [[204, 133], [242, 150]], curve: true, at: 4.7, color: 'user' },
+    { id: 'alert', points: [[204, 199], [242, 166]], curve: true, at: 4.75, color: 'line' },
+    { id: 'dev', points: [[204, 305], [240, 277]], curve: true, at: 4.8, color: 'agent' },
+    { id: 'chatrt', points: [[352, 184], [352, 207], [692, 207], [692, 258]], at: 4.8, color: 'user' },
+    { id: 'releasert', points: [[576, 347], [614, 312]], curve: true, at: 4.85, color: 'agent' },
+    { id: 'rttool', points: [[770, 298], [786, 298]], at: 4.9, color: 'runtime' },
+    { id: 'toolops', points: [[942, 298], [994, 298]], at: 4.95, color: 'runtime' },
+    { id: 'rtmodel', points: [[692, 338], [692, 419], [832, 419], [832, 438]], at: 4.9, color: 'platform' },
+    { id: 'modelllm', points: [[942, 469], [994, 469]], at: 5.0, color: 'platform' },
+  ],
+
+  packets: [
+    { on: 'oncall', at: 5.0, dur: 0.6, color: 'user' },
+    { on: 'dev', at: 5.2, dur: 0.6, color: 'agent' },
+    { on: 'chatrt', at: 5.6, dur: 0.9, color: 'user' },
+    { on: 'releasert', at: 5.9, dur: 0.6, color: 'agent' },
+    { on: 'rtmodel', at: 6.6, dur: 0.6, color: 'platform' },
+    { on: 'toolops', at: 7.0, dur: 0.45, color: 'runtime' },
+    { on: 'modelllm', at: 7.25, dur: 0.45, color: 'platform' },
+    { on: 'toolops', at: 7.55, dur: 0.45, color: 'runtime', reverse: true },
+    { on: 'modelllm', at: 7.8, dur: 0.45, color: 'platform', reverse: true },
+    { on: 'rtmodel', at: 8.3, dur: 0.6, color: 'platform', reverse: true },
+    { on: 'chatrt', at: 8.9, dur: 0.9, color: 'user', reverse: true },
+  ],
+
+  captions: [
+    { at: 0.3, color: '#2563eb', text: L('终端用户层：对话入口、连接管理、对话内审批', 'End-user layer: chat, connections, in-chat approvals') },
+    { at: 1.5, color: '#7c3aed', text: L('Agent 管理层：统一的 Manifest 与连接器规范', 'Agent management: one Manifest and connector standard') },
+    { at: 2.7, color: '#d97706', text: L('运行时：持久化执行，工具调用只经过工具网关', 'Runtime: durable execution, tools only via the gateway') },
+    { at: 3.7, color: '#0d9488', text: L('平台能力层：模型计费、配额与 SSO、可观测性', 'Platform: model billing, quota & SSO, observability') },
+    { at: 5.0, color: '#0f172a', text: L('一次对话：模型和工具调用都经过平台网关', 'One conversation: every model and tool call goes through the platform') },
+    { at: 8.6, color: '#0f172a', text: L('凭证与模型访问集中管理，每一笔用量都归属到团队', 'Credentials and model access are central; every dollar maps to a team') },
+  ],
+}));

@@ -1,0 +1,15 @@
+{
+  "name": "agent-platform-diagrams",
+  "private": true,
+  "type": "module",
+  "description": "Renders the animated architecture diagrams in assets/diagrams as GIF and PNG.",
+  "scripts": {
+    "render": "node render.mjs",
+    "preview": "node render.mjs --preview"
+  },
+  "dependencies": {
+    "gifenc": "^1.0.3",
+    "pngjs": "^7.0.0",
+    "puppeteer-core": "^23.11.1"
+  }
+}
