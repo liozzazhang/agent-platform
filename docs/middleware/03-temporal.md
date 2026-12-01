@@ -2,7 +2,7 @@
 
 [返回目录](README.md)
 
-> 本篇目前是概览，覆盖了核心概念和架构。各组件的逐项细讲待学习，学完后补充到对应章节。
+> 前十四节是概览。从第十五节起按文末的清单逐项细讲，学完一项就从清单里划掉。
 
 ## 一、Temporal 解决什么问题
 
@@ -987,7 +987,7 @@ Client 不确定上次是否成功时，用同一个 ID 重发即可。ID 用随
 
 ### 4. signal-with-start 和资源级互斥
 
-`start_workflow(..., start_signal="...", start_signal_args=[...])`：不存在就创建并送入 Signal，存在就只发 Signal，是一个原子操作，详见 Signal 一节。
+`start_workflow(..., start_signal="...", start_signal_args=[...])`：不存在就创建并送入 Signal，存在就只发 Signal，是一个原子操作。和 Update-With-Start 的差别见 [第十五节](#十五和运行中的-workflow-交互)。
 
 资源级互斥的常见做法：每台主机一个专门排队的 Workflow，ID 是主机名（如 `host-lock-db-01`），变更用 signal-with-start 发「申请」，它每次放行一个，用完发「释放」。同一个 ID 同时只有一个执行，这个排队 Workflow 在集群里天然唯一。
 
@@ -1046,9 +1046,289 @@ sequenceDiagram
 | 敏感数据 | 历史里会保存 Activity 的输入输出，需要配置 Payload Codec 加密 |
 | 版本升级 | 修改 Workflow 逻辑时，要保证正在运行的旧任务还能正确重放：用新的 task queue，或者用 SDK 的版本标记（patching） |
 
-## 十五、待学习
+## 十五、和运行中的 Workflow 交互
 
-- Signal、Query、Update 三种和运行中 Workflow 交互的方式，以及各自的适用场景
+Workflow 跑起来之后，外部还要跟它打交道：审批、改一个参数、看现在进行到哪一步。这三件事分别用 Signal、Query、Update。三条路都是 Client 找 Server，Server 再通过任务队列找到 Worker。调用方不连接 Worker。
+
+| | Signal | Query | Update |
+| --- | --- | --- | --- |
+| 做什么 | 把一份数据送进 Workflow，让它改自己的状态 | 读当前状态 | 改状态，并且把结果返回给调用方 |
+| 调用方何时返回 | Server 把消息写入历史之后。不等处理函数跑完 | 处理函数返回之后 | 可以选择「已接受」或「已完成」 |
+| 当时没有 Worker | 消息先记在历史里，Worker 回来再处理 | 失败 | 调用方会一直重试，直到有 Worker 或自己超时 |
+| 是否写入历史 | `WorkflowExecutionSignaled` | 不写 | 通过校验后写 `WorkflowExecutionUpdateAccepted`，跑完写 `WorkflowExecutionUpdateCompleted`。校验拒绝则什么都不写 |
+| 能否返回值 | 不能 | 能 | 能 |
+| 处理函数 | `def` 或 `async def`。通常只改状态，也可以 `await` | 必须是同步 `def`，只读 | `def` 或 `async def`，可改状态，也可以 `await` |
+| 发给已经结束的执行 | 失败 | 保留期内可以（Terminate 除外） | 失败 |
+| 另一个 Workflow 能否直接发 | 能 | 不能。结果不进历史，拿来做判断会不确定 | 不能，要放进 Activity |
+
+### 1. Signal
+
+Signal 是把一件已经发生的事告诉 Workflow。第二节里的审批就是它：
+
+```python
+@workflow.defn
+class ChangeWorkflow:
+    def __init__(self) -> None:
+        self.approved = False
+        self.approver = ""
+
+    @workflow.signal
+    def approve(self, approver: str) -> None:
+        if self.approved:                    # 同一条审批再送一次，保持第一次的结果
+            return
+        self.approved = True
+        self.approver = approver
+
+    @workflow.run
+    async def run(self, change_id: str) -> str:
+        await workflow.execute_activity(health_check, change_id, start_to_close_timeout=timedelta(minutes=5))
+        await workflow.execute_activity(run_upgrade, change_id, start_to_close_timeout=timedelta(minutes=30))
+        await workflow.wait_condition(lambda: self.approved)
+        await workflow.execute_activity(close_ticket, change_id, start_to_close_timeout=timedelta(minutes=1))
+        return "done"
+```
+
+```python
+handle = client.get_workflow_handle("change-12345")
+await handle.signal(ChangeWorkflow.approve, "alice")
+```
+
+`signal()` 返回，只说明历史里已经有了 `WorkflowExecutionSignaled`。处理函数可能还没跑。Worker 全部下线时，这次调用仍然成功，消息留在历史里，Worker 恢复后补上。
+
+处理函数在下一次 Workflow 任务里执行。主流程正停在 `wait_condition` 上时，任务进来，先跑 `approve`，再重新检查条件，条件成立就往下走。主流程正停在 `await execute_activity(...)` 上时，处理函数同样会先跑，把 `self.approved` 改掉；`await` 后面的代码要等这个 Activity 结束才继续。Signal 不会打断正在跑的 Activity。
+
+Worker 按历史顺序执行处理函数。重放时这些函数会再跑一遍，所以它们和 `run` 一样必须是确定的：不能直接做 I/O、不能读系统时间。通常只改内存里的字段，真正的动作仍由主流程去安排 Activity。处理函数里抛出异常时，调用方早就收到了成功，Workflow 任务却会失败并被反复重派。不接受的输入直接 `return`。
+
+**从另一个 Workflow 发。** 变更流程要通知那台主机的排队流程时：
+
+```python
+lock = workflow.get_external_workflow_handle_for(HostLockWorkflow.run, f"host-lock-{host}")
+await lock.signal(HostLockWorkflow.release, change_id)
+```
+
+发送方历史里记 `SignalExternalWorkflowExecutionInitiated`，接收方历史里记 `WorkflowExecutionSignaled`。Workflow 之间的这只句柄只能发 Signal，不能 Query，也不能 Update。
+
+**Signal-With-Start。** 第十一节的资源锁要用它：Workflow 不存在就创建，并把 Signal 一起送进去；已经存在就只发 Signal。Server 把两件事做成一次写入，不会出现「创建成功、Signal 没送上」，也不会把 Signal 送到一个还不存在的执行。
+
+`WorkflowIDConflictPolicy` 来自 `temporalio.common`。`start_signal` 用处理函数的名字，默认就是方法名。
+
+```python
+await client.start_workflow(
+    HostLockWorkflow.run,
+    host,
+    id=f"host-lock-{host}",
+    task_queue="host-locks",
+    start_signal="acquire",
+    start_signal_args=[change_id],
+    id_conflict_policy=WorkflowIDConflictPolicy.USE_EXISTING,
+)
+```
+
+随启动送入的 Signal 在 `run()` 开始之前就被处理函数看到。处理函数要读启动参数时，用 `@workflow.init` 标在 `__init__` 上，让 `__init__` 先拿到和 `run` 相同的参数。见本节第 5 小节。
+
+**重复送达。** 同一次 `signal()` 因为网络问题被 SDK 重试时，Server 用请求 ID 去掉重复，处理函数只会跑一次。调用方自己又发起了第二次 `signal()`，那就是两条消息。审批这种「到了就行」的信号，用上面的 `if self.approved` 吃掉第二次。每一条都要单独生效时，把业务 ID 放进参数，处理函数记在 dict 里跳过见过的 ID。dict 按插入顺序遍历，是确定的。
+
+Signal 的参数会整份进历史，受前面说过的单条 payload 大小限制。大块数据放外部存储，Signal 里只带引用。
+
+### 2. Query
+
+Query 用来读 Workflow 记在内存里的状态。页面上的「当前阶段、谁批的、改过的窗口」适合用它。
+
+```python
+@workflow.query
+def status(self) -> ChangeStatus:
+    return ChangeStatus(phase=self.phase, approved=self.approved, approver=self.approver)
+```
+
+```python
+status = await handle.query(ChangeWorkflow.status)
+```
+
+处理函数必须是同步的 `def`，不能 `await`，也不能改字段。它不产生历史事件，重放时也不会再跑。函数里抛出的异常只让这一次查询失败（`WorkflowQueryFailedError`），不会让 Workflow 任务失败。
+
+查询由 Worker 执行：Worker 先把已经写下的历史应用到内存里的对象上，再调用处理函数，因此能看到此前已经处理过的 Signal 和 Update。由此带来三个后果：
+
+- 所有 Worker 都不在线时，查询失败（`FAILED_PRECONDITION`），哪怕 Server 上历史完好。Web UI 直接读 Server 上的历史，不经过 Query。
+- 保留期内历史还在的关闭执行可以查，包括完成、失败、取消和超时，前提是还有 Worker 在听原来的任务队列。被 Terminate 的执行不支持查询。
+- 处理函数要短。它和 Workflow 任务共用两秒的死锁检测，卡住会把 Workflow 任务打失败。
+
+`reject_condition` 不设时，运行中的执行和已经关闭的执行都可以查。设成 `NOT_OPEN` 会拒绝已经关闭的执行。设成 `NOT_COMPLETED_CLEANLY` 时，运行中的和正常完成的可以查，失败、取消、超时的会被拒绝。
+
+### 3. Update
+
+有些调用既要改状态，又要当场知道改没改成。维护窗口只允许在「等审批」阶段修改，调用方要根据成功或拒绝决定要不要改自己的变更单。Signal 没有返回值，Query 不能修改。这是 Update。
+
+```python
+@workflow.update
+def set_window(self, window: Window) -> Window:
+    self.window = window
+    return self.window
+
+@set_window.validator
+def validate_window(self, window: Window) -> None:
+    if self.phase != "waiting_approval":
+        raise ApplicationError(f"当前阶段 {self.phase} 不能改窗口")
+    if window.start >= window.end:
+        raise ApplicationError("窗口起止颠倒")
+```
+
+主流程进入等待时把 `self.phase` 设为 `"waiting_approval"`。`ApplicationError` 来自 `temporalio.exceptions`。
+
+```python
+new_window = await handle.execute_update(ChangeWorkflow.set_window, Window("02:00", "04:00"))
+```
+
+校验函数和 Query 一样：同步、不能阻塞、只用来拒绝。它抛出任何异常，Update 就被拒绝，历史里不留痕迹，Workflow 状态不变，调用方得到 `WorkflowUpdateFailedError`。没有校验函数时，Update 一律接受。
+
+接受之后历史里出现 `WorkflowExecutionUpdateAccepted`，处理函数的返回值写在随后的 `WorkflowExecutionUpdateCompleted` 里。调用方可以只等到接受：
+
+```python
+from temporalio.client import WorkflowUpdateStage
+
+pending = await handle.start_update(
+    ChangeWorkflow.set_window,
+    Window("02:00", "04:00"),
+    wait_for_stage=WorkflowUpdateStage.ACCEPTED,
+)
+new_window = await pending.result()          # 再等到处理函数跑完
+```
+
+处理函数很快、只改内存时，直接 `execute_update`，它等到完成。处理函数里要 `await` Activity 时，先等到 `ACCEPTED` 才能确认请求已经进了历史；完成要等 Activity 结束。
+
+**失败落在哪一层：**
+
+| 发生了什么 | Workflow 本身 | 调用方 |
+| --- | --- | --- |
+| 校验函数抛异常 | 无记录，状态不变 | `WorkflowUpdateFailedError` |
+| 处理函数抛 `ApplicationError`，或它 await 的 Activity 把重试用完 | 继续跑。接受事件已经在历史里 | `WorkflowUpdateFailedError` |
+| 处理函数抛了其他未声明的异常 | Workflow 任务失败并被反复重派，和主流程里的未处理异常一样 | 接受前是 `FAILED_PRECONDITION`；接受后 Update 仍在，修好代码再取结果 |
+| 调用方自己超时或取消等待 | Update 不因此取消 | `WorkflowUpdateRPCTimeoutOrCancelledError`，只说明这次 RPC 没等到 |
+
+第三行是故意卡住：代码修好后，Update 的结果还在。第二行要避免先改了 `self` 再抛 `ApplicationError`。重放会把改动做上去，调用方看到的却是失败。能事先判断的拒绝放在校验函数里，处理函数只在确定成功时写状态。
+
+**Update ID。** 每个 Update 有一个 ID，不传则 SDK 生成 UUID。同一次 Run 里，用同一个 ID 再发一次，Server 不会再跑处理函数，而是把已有的结果交回来。
+
+```python
+await handle.execute_update(
+    ChangeWorkflow.set_window,
+    Window("02:00", "04:00"),
+    id=f"set-window-{change_id}-02",
+)
+```
+
+RPC 超时之后用这个 ID 取回结果，避免换一个新 ID 再改一次：
+
+```python
+pending = handle.get_update_handle_for(
+    ChangeWorkflow.set_window, f"set-window-{change_id}-02")
+new_window = await pending.result()
+```
+
+去重只在同一次 Run 内有效。continue-as-new 会新开一段历史，同一个 Update ID 可以再次被接受。跨过 continue-as-new 还要去重时，把已经处理过的 ID 放进新一段的输入。`workflow.current_update_info()` 能读到当前这次的 ID。
+
+单次执行能接受的 Update 总数、以及同时进行中的个数，都有上限。改动很密时改用 Signal，或者把多次修改合成一次。
+
+Workflow 不能直接向另一个 Workflow 发 Update。需要这种调用时，放进 Activity，在 Activity 里使用 Client。
+
+**Update-With-Start。** 执行不存在时可以顺带创建，并且 Update 会在 `run()` 之前处理。开源 Server 建议 1.28 及以上。它和 Signal-With-Start 不一样：Worker 当时不在时，Workflow 可能已经创建，Update 却没送进去。SDK 会重试这次请求，不能当成「要么都成、要么都没发生」。
+
+```python
+from temporalio.client import WithStartWorkflowOperation
+from temporalio.common import WorkflowIDConflictPolicy
+
+start_op = WithStartWorkflowOperation(
+    ChangeWorkflow.run,
+    req,
+    id=f"change-{req.change_id}",
+    id_conflict_policy=WorkflowIDConflictPolicy.USE_EXISTING,
+    task_queue="changes",
+)
+window = await client.execute_update_with_start_workflow(
+    ChangeWorkflow.set_window,
+    Window("02:00", "04:00"),
+    start_workflow_operation=start_op,
+)
+```
+
+`WithStartWorkflowOperation` 只能使用一次，`id_conflict_policy` 必填。
+
+### 4. 怎么选
+
+| 场景 | 用 |
+| --- | --- |
+| 审批通过、主机做完了、外部系统回调 | Signal。送进历史即可，调用方不需要 Workflow 的返回值 |
+| 页面展示当前阶段 | Query |
+| 修改必须当场知道接受还是拒绝，例如改维护窗口 | Update，用校验函数拒绝不合法的请求 |
+| 修改本身要等一次 Activity 的结果再答复调用方 | 异步的 Update，调用方先等 `ACCEPTED` |
+| 每台主机一个常驻流程，调用方只负责把申请送进去 | Signal-With-Start |
+| 同上，但调用方要立刻拿到排队结果 | Update-With-Start。要接受它可能先把 Workflow 创建出来 |
+
+第十节的取消、终止、重置用来停掉执行。业务上的「请求取消，让 Workflow 自己收尾」才做成 Signal 或 Update。
+
+### 5. 异步处理函数
+
+同步处理函数在一次 Workflow 任务里从头跑到尾，中间不会切回主流程。只改几个字段时用同步写法。
+
+处理函数写成 `async def` 之后，可以 `await` Activity、子 Workflow、`workflow.sleep` 和 `wait_condition`。它和主流程、以及其他异步处理函数并发执行，在每个 `await` 处切换。两个处理函数交错写同一组字段，会把两次 Activity 的结果拼到一起。需要互斥时用 `asyncio.Lock`。这把锁由 Workflow 自己的调度器管理，重放是确定的：
+
+```python
+def __init__(self) -> None:
+    self.lock = asyncio.Lock()
+
+@workflow.update
+async def set_window(self, window: Window) -> Window:
+    async with self.lock:
+        await workflow.execute_activity(
+            check_calendar, window, start_to_close_timeout=timedelta(seconds=10))
+        self.window = window
+        return self.window
+```
+
+主流程结束或 continue-as-new 时，如果还有异步处理函数停在 `await` 上，那些函数会被打断。Update 的调用方之后再取结果，会发现 Workflow 已经不在。主流程在 `return` 和 continue-as-new 之前先等它们结束：
+
+```python
+await workflow.wait_condition(workflow.all_handlers_finished)
+```
+
+确定某个处理函数可以半途丢掉时，在装饰器上标明，Worker 就不再为它告警：
+
+```python
+@workflow.signal(unfinished_policy=workflow.HandlerUnfinishedPolicy.ABANDON)
+async def notify(self, text: str) -> None:
+    await workflow.sleep(timedelta(hours=1))
+```
+
+Update 的处理函数里不能 continue-as-new。截断历史仍写在 `run` 里，并且先等 `all_handlers_finished`。
+
+**`@workflow.init`。** 普通的 `__init__` 没有参数。Signal-With-Start 和 Update-With-Start 会在 `run()` 之前调用处理函数。处理函数要看启动参数时，得让 `__init__` 先拿到：
+
+```python
+@workflow.init
+def __init__(self, req: ChangeRequest) -> None:
+    self.phase = "starting"
+    self.change_id = req.change_id
+
+@workflow.run
+async def run(self, req: ChangeRequest) -> str:
+    ...
+```
+
+`__init__` 和 `run` 的参数列表保持一致。不用 `@workflow.init` 时，`__init__` 仍在处理函数之前执行，但看不到 `req`。
+
+### 6. 常见的坑
+
+| 坑 | 现象 | 处理 |
+| --- | --- | --- |
+| 把 `signal()` 返回当成「Workflow 已经处理完」 | 调用方以为审批已生效，Workflow 还停在旧状态 | 只要求送达用 Signal；要求处理完并拿到结果用 Update |
+| Signal 处理函数里抛异常或直接做 I/O | 调用方已成功，随后 Workflow 任务反复失败；I/O 在重放时会再做一次 | 只改字段，不接受的输入直接 `return`，动作交给主流程 |
+| 查询时 Worker 全挂 | `FAILED_PRECONDITION` | 展示历史用 Web UI 或事件历史；Query 只读需要跑代码才能算出来的状态 |
+| 校验写在处理函数里，用抛异常拒绝 | 历史里留下一次已接受又失败的 Update，前面的赋值也会留在状态里 | 能事先判断的拒绝放进 `@update.validator` |
+| RPC 超时后换一个新的 Update ID 重发 | 同一次修改做了两遍 | 固定 Update ID，超时后用 `get_update_handle_for` 取同一次结果 |
+| `run` 直接返回，异步处理函数还在等 Activity | Update 结果拿不到，Worker 打告警 | `return` 前 `await workflow.wait_condition(workflow.all_handlers_finished)` |
+| 把 Update-With-Start 当成一次原子写入 | Workflow 已创建，Update 没送上 | 调用方按 Update ID 重试。不能接受这个窗口时，用 Signal-With-Start |
+
+## 十六、待学习
+
 - 定时器、子 Workflow、continue-as-new
 - 版本升级：task queue 隔离与 patching 的对比
 - Schedules（定时启动 Workflow）
@@ -1056,6 +1336,6 @@ sequenceDiagram
 - Payload Codec 与 Codec Server
 - Worker 调优：并发数、缓存大小
 
-## 十六、在本项目中的使用
+## 十七、在本项目中的使用
 
 待补充。
