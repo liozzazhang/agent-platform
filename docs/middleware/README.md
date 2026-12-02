@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | [01 消息模型基础](01-messaging-basics.md) | 消息与队列的区别；队列、发布订阅、日志流三种模型；Redis、RabbitMQ、Kafka、SQS、NATS 怎么对应 | 已完成 |
 | [02 NATS](02-nats.md) | 协议、subject、核心 NATS 的三种通信模式；JetStream 的 stream、发布确认、consumer、投递方式、起点、确认与重投、投递保证 | 已完成，多副本与 KV 待学习 |
-| [03 Temporal](03-temporal.md) | 持久化执行的概念；和「类 + 文件 + 锁」自己实现的对比；Workflow 与 Activity 的划分、确定性、幂等与声明式；服务端组件与一次执行的流转 | 逐项细讲进行中 |
+| [03 Temporal](03-temporal.md) | 持久化执行；Workflow 与 Activity；服务端、两个数据库和 Execution；事件历史与重放；Signal、Query、Update；定时器、子 Workflow、continue-as-new、Schedule | 逐项细讲进行中 |
 | [04 可观测性](04-observability.md) | OpenTelemetry、structlog 与 Telegraf、exporter、Prometheus、Grafana 的分工 | 已完成 |
 | [05 SSE](05-sse.md) | SSE 是什么；和轮询、WebSocket 的区别；断线重连；「持久化主路 + 实时旁路」模式 | 已完成 |
 | 06 锁 | 以 Python 为主，对照 Go、Java：进程内的锁、文件锁、数据库锁、分布式锁，以及 Temporal Workflow ID 的唯一性 | 待写 |

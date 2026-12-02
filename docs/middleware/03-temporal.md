@@ -2,7 +2,7 @@
 
 [返回目录](README.md)
 
-> 本篇目前是概览，覆盖了核心概念和架构。各组件的逐项细讲待学习，学完后补充到对应章节。
+> 按学习顺序记录。版本升级、失败补偿、测试、加密和 Worker 调优还没写。
 
 ## 一、Temporal 解决什么问题
 
@@ -331,6 +331,26 @@ Python SDK 里，`async def` 的 Activity 运行在 Worker 的事件循环上。
 
 类比外卖平台：Client 是下单的顾客，下了单就可以走；Server 是平台，记录订单状态、维护待接单列表、超时重新派单，但自己不做饭也不送餐；Worker 是骑手，主动打开 App 抢单。
 
+另一套类比用来记「方案在谁手里」。Client 是甲方，Server 是项目办公室，Worker 是外包公司。
+
+| Temporal | 在这套类比里 |
+| --- | --- |
+| Client | 甲方：立项、问进度（Query）、签字（Signal、Update）、叫停（取消） |
+| Server | 项目办公室：施工日志、派单、闹钟。不看方案，不干活，也不判断业务对错 |
+| Task Queue | 按资质划分的公告栏 |
+| Worker 进程 | 外包公司。一个进程里通常既注册了 Workflow，也注册了 Activity |
+| Workflow 代码 | 施工方案。每个 Worker 手里一份，Server 上没有 |
+| Workflow Task | 「日志有更新，请决定下一步」 |
+| Activity Task | 一张具体的工单 |
+| sticky 缓存 | 包工头脑子里记着的进度 |
+| 重放 | 新 Worker 拿着同一份方案，逐条核对施工日志 |
+
+三件事和字面意思不一样：
+
+- Server 保存的是事件历史和当前状态，不是 Workflow 代码。下一步做什么，要由 Worker 执行代码才知道。
+- Worker 交回的是「请安排这一步」，Server 负责记下并派发，不审核这一步做得对不对。
+- 等人工确认用的是 `wait_condition` 加上 Signal 或 Update。`await` 除了等 Activity，还可以等条件、等时间、等子 Workflow。
+
 **Worker：**
 
 ```python
@@ -380,7 +400,7 @@ result = await handle.result()
 | 8 | `signal(approve)` | 记下 Signal，放一个「有新消息」的任务 | |
 | 9 | | | Workflow 继续执行升级、关闭变更单 |
 
-每一步都可以由不同机器上的 Worker 完成，谁先来领，任务就归谁。
+同一个 Execution 的 Workflow 任务，同一时刻只有一个在执行，并且优先回到上次处理它的 Worker。Activity 任务没有这个限制，谁先领走谁执行。见本节第 6 小节。
 
 ### 3. 为什么是 Worker 主动来领
 
@@ -455,6 +475,122 @@ flowchart TB
 
 - **本地：** `temporal server start-dev` 一条命令，所有服务端组件在一个进程里，内置 SQLite，UI 在 `localhost:8233`。
 - **生产：** Helm 部署，各组件分开扩容；或使用托管的 Temporal Cloud。
+
+### 6. 业务侧全图
+
+上一小节是 Server 内部。把业务服务放进来之后，要分开两个数据库，也要分清谁才是 Client。
+
+谁调用 Temporal 的 API，谁就是 Client。前面的告警例子里，API 直接发 Signal，所以 API 是 Client。本项目里 Run API 只把受理记录和 outbox 写进业务库，由派发器去启动 Workflow，派发器才是 Client。
+
+```mermaid
+flowchart TB
+    U["调用方"]
+    subgraph biz["业务服务"]
+        API["Run API"]
+        D["派发器<br/>本项目里的 Temporal Client"]
+    end
+    BPG[("业务 PostgreSQL<br/>受理记录、outbox、状态、报告")]
+    subgraph ts["Temporal Server<br/>不运行业务代码"]
+        FE["Frontend"]
+        HIS["History"]
+        MAT["Matching"]
+    end
+    TDB[("Temporal 数据库<br/>事件历史、待办任务<br/>只有 Server 读写")]
+    subgraph wk["Agent Worker"]
+        WF["Workflow 代码<br/>决定下一步"]
+        ACT["Activity 代码<br/>真正干活"]
+    end
+    EXT["模型网关、工具网关、NATS"]
+    UI["Temporal Web UI"]
+
+    U --> API
+    API --> BPG
+    D --> BPG
+    D --> FE
+    FE --> HIS
+    FE --> MAT
+    HIS <--> MAT
+    HIS --> TDB
+    MAT --> TDB
+    WF <-->|"领 Workflow 任务<br/>回报命令"| FE
+    ACT <-->|"领 Activity 任务<br/>回报结果"| FE
+    ACT --> BPG
+    ACT --> EXT
+    UI --> FE
+```
+
+| 数据 | 存在哪里 | 谁能读写 |
+| --- | --- | --- |
+| 事件历史、Workflow 输入输出、Activity 参数和结果、Signal、定时器、待办任务 | Temporal 自己的数据库 | 只有 Temporal Server。Worker 和业务服务都不直连 |
+| 受理记录、outbox、状态、报告、配额 | 业务 PostgreSQL | Run API、派发器，以及 Worker 里的 Activity |
+| 执行到一半时的 Workflow 变量 | Worker 内存里的缓存 | 丢了可以按历史重建 |
+
+两个库可以放在同一个 PostgreSQL 集群里，但是两个独立的 database。和业务库交互的是 Activity。Workflow 代码只通过 `await` 把命令交给 Server。
+
+一次执行在两边之间的往返：
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant D as 派发器
+    participant S as Temporal Server
+    participant WA as Worker A
+    participant WB as Worker B
+    participant BPG as 业务 PostgreSQL
+
+    D->>S: 启动 Workflow，ID 为 run_123
+    S-->>D: 已记下。Client 到此结束
+    WA->>S: 领到 Workflow 任务
+    WA->>WA: 执行到 await execute_activity
+    WA->>S: 回报命令：请安排这个 Activity
+    WB->>S: 领到 Activity 任务
+    WB->>BPG: 写入业务状态
+    WB->>S: 回报结果
+    WA->>S: 再来领。这个任务优先回到 A
+    WA->>WA: 从 await 的下一行继续
+```
+
+和「一条消息领走后自己跑完全程」的队列不同：这里每跨过一个 `await`，Worker 都把这一步交回 Server，Server 记下之后再放出下一个任务。
+
+**同一个 Execution 为什么同时只有一个 Workflow 任务。** 两个 Worker 拿着同一份历史同时往下执行，会把同一步安排两次。Server 对每个 Execution 采用单一写入者：同一个 Workflow ID 的请求落到同一个 History 分片，同一时刻最多放出一个 Workflow Task。`asyncio.gather` 同时安排的多个 Activity 可以并行，那部分写业务库的竞态要自己处理，例如状态序号、条件更新。
+
+优先回到原来的 Worker，靠的是 sticky，不是分片：
+
+| | History 分片 | sticky |
+| --- | --- | --- |
+| 决定什么 | 这份历史归 Server 里的哪个节点 | 下一个 Workflow 任务优先派给哪个 Worker |
+| 依据 | `hash(Workflow ID)`，固定不变 | 上一次是谁处理的 |
+| Worker 挂了 | 记录一直在 Server 上，不在 Worker 上 | 大约 10 秒内没人来领，任务回到普通队列，别的 Worker 重放后接手 |
+
+Activity 任务没有 sticky，谁先来谁领。
+
+### 7. 实例是 Workflow Execution
+
+「实例」指的是 Server 上的一次 Workflow Execution，不是 Python 里 `HostPatrolWorkflow()` 这个对象。代码里不用把 Execution 传来传去，用 Workflow ID 向 Server 要句柄即可：`client.get_workflow_handle("run_123")`。
+
+| | Workflow Execution | Worker 内存里的对象 |
+| --- | --- | --- |
+| 在哪里 | Server：事件历史，加上当前状态 | Worker 进程 |
+| 丢了会怎样 | 这是正本 | 按历史重放就能重建 |
+
+```text
+Namespace
+└── Workflow ID：业务键，例如 run_123
+    └── Run ID：每一次执行一个。这才是 Workflow Execution
+        ├── 事件历史
+        ├── Activity Execution：工单号是 Activity ID，重试只把尝试次数加一
+        ├── Timer、Signal、Update：记在这份历史上
+        └── 子 Workflow：另一个独立的 Workflow Execution
+```
+
+| 名称 | 是不是一份独立档案 | 说明 |
+| --- | --- | --- |
+| Workflow Execution | 是 | 有 Workflow ID 和 Run ID，可以单独查询、取消、终止。重新启动、continue-as-new、reset 都会在同一个 Workflow ID 下生成新的 Run |
+| Activity Execution | 挂在所属的 Workflow Execution 上 | 每次 `execute_activity` 一个。默认按安排顺序编号。Web UI 里从所属 Workflow 的 Pending Activities 查看 |
+| 子 Workflow | 是 | 有自己的 ID 和历史，并记着父 Execution 是谁 |
+| Timer、Signal、Update | 挂在所属的 Workflow Execution 上 | Update 有 Update ID，用于去重 |
+| Workflow Task、Activity Task | 不是档案 | 队列里的派工通知。领走即结束，丢了 Server 会按当前状态再放一张 |
+| Schedule | 是，独立对象 | 有 Schedule ID。到点启动新的 Workflow Execution |
 
 ## 六、Task Queue
 
@@ -657,6 +793,20 @@ temporal workflow describe --workflow-id change-12345              # 当前状�
 
 `await` 是暂停点，不是决定下一步的地方。下一步由 `await` 之后的代码决定，历史只记录发生过的事实，每次重放靠重新执行代码把「下一步」算出来。
 
+Workflow 协程自己不连接 Server。它停在 `await` 上之前，只是让 SDK 记下一条命令，例如「启动一个一小时的 Timer」。这次 Workflow 任务里该跑的代码都停住以后，Worker 再把命令发给 Server，然后去领别的任务。
+
+恢复靠两件事：Server 把新事件放进下一个 Workflow 任务里，Worker 领到后，SDK 把结果写进正在等待的 Future，协程从 `await` 的下一行继续。后半步和普通 asyncio 一样。
+
+| | `await asyncio.sleep(1)` | `await workflow.wait_condition(..., timeout=1 小时)` |
+| --- | --- | --- |
+| 谁负责到点 | 本机事件循环 | Server 上的 Timer |
+| 协程从哪里继续 | `await` 的下一行 | `await` 的下一行 |
+| 进程重启之后 | 协程没了 | Timer 还在。新 Worker 重放后继续 |
+
+`wait_condition` 本身不产生命令，只有 `timeout` 会产生 Timer。条件由 SDK 在每次新事件进来时本地检查，例如收到 Signal 之后再看 `self.stop`。不带 `timeout`、条件也不成立时，交回的命令是空的，Server 等下一次事件再派任务。
+
+Workflow 里的 `await` 只能等 SDK 提供的东西：Activity、定时器、条件、子 Workflow。`asyncio.sleep` 会被 SDK 转成持久化 Timer。`aiohttp`、`asyncpg` 这种真实网络调用在 Workflow 里会报错，要放进 Activity。自己写的 `async def` 如果内部没有这些等待，会一口气跑完，不会在这里暂停。
+
 **`execute_activity` 必须 `await`**，否则只创建了协程对象，Activity 根本没有被安排。想并发执行可以先启动后等待：
 
 ```python
@@ -696,7 +846,62 @@ SDK 按历史里每一次 Workflow 任务的边界分批对账：每一批事件
 
 重放本身不留记录。缓存被淘汰但 Worker 还活着时，它同样会拉完整历史重放，历史里看不出区别。
 
-历史越长，重放越慢，这是限制单个历史大小（约 5 万条事件或 50MB）的原因之一。超长流程用 continue-as-new 截断：以当前状态作为输入，开启一段新的历史接着跑。
+历史越长，重放越慢，这是限制单个历史大小（约 5 万条事件或 50MB）的原因之一。大约超过 1 万条事件或 10MB 时，`is_continue_as_new_suggested()` 变为真。超长流程用 continue-as-new 截断后接着跑，旧 Run 的历史保留到 namespace 的保留期，见第十三节。
+
+### 6. 平时接着走，换了 Worker 才从头
+
+用一个每小时巡检一次的循环看这两种恢复。完整写法在第十三节，这里只留和恢复有关的几行：
+
+```python
+while not self.stop:
+    await workflow.execute_activity(
+        inspect_all, start_to_close_timeout=timedelta(minutes=10))
+    state.rounds += 1
+    try:
+        await workflow.wait_condition(lambda: self.stop, timeout=timedelta(hours=1))
+    except asyncio.TimeoutError:
+        pass
+    if workflow.info().is_continue_as_new_suggested():
+        workflow.continue_as_new(state)
+```
+
+`is_continue_as_new_suggested()` 平时是假的。超时之后回到 `while`，仍是同一个 Run。它为真时，`continue_as_new` 结束当前 Run，用传进去的 `state` 开启一个新 Run。
+
+跑了一轮半之后，Server 上的历史大致是（省略每个 Workflow 任务的三条事件）：
+
+```text
+ 1  WorkflowExecutionStarted    输入 state = LoopState(rounds=0)
+ 5  ActivityTaskScheduled       第 1 次 inspect_all
+ 7  ActivityTaskCompleted       第 1 次的结果
+11  TimerStarted                1 小时
+12  TimerFired
+16  ActivityTaskScheduled       第 2 次 inspect_all
+```
+
+**缓存还在时，不会重新调用 `run()`。** 协程对象停在 `await` 上，局部变量都在。每个 Workflow 任务只把新事件填进对应的等待，然后从那一行继续：
+
+| Workflow 任务 | 原因 | 代码执行到哪里 |
+| --- | --- | --- |
+| 第 1 个 | 启动 | 进入循环，调用第 1 次 `execute_activity`，停住 |
+| 第 2 个 | 第 1 次 Activity 完成 | `rounds` 从 0 变成 1，调用 `wait_condition`，停住 |
+| 第 3 个 | 时间到 | 超时返回，回到循环，调用第 2 次 `execute_activity`，停住 |
+
+第 3 个任务里的 `inspect_all` 是新的一轮，会真的执行。`rounds += 1` 每一轮只执行一次。
+
+**缓存没了，才从头调用 `run()`。** 新 Worker 用事件 1 里的输入重新执行。每遇到一个 `await`，按调用顺序和历史对照：
+
+| 代码 | 历史里有什么 | 实际做什么 |
+| --- | --- | --- |
+| 第 1 次 `execute_activity` | 已完成 | 直接用记下的结果，不再执行 `inspect_all` |
+| `rounds += 1` | 不记在历史里 | 重新算一遍，0 变成 1，把内存状态补回来 |
+| `wait_condition` 的 Timer | 已经 Fired | 按超时立刻返回，不会再等一小时 |
+| 第 2 次 `execute_activity` | 已安排，还没有完成事件 | 不再安排一次。协程停在这个 `await` 上，等完成事件 |
+
+「做过没有」按调用顺序认，不按函数名认。同一次 Run 里第 N 次 `execute_activity` 对应历史里第 N 个 Activity，定时器也一样。前面插入或删掉一步，序号就对不上，这就是第八节的非确定性错误。
+
+第 2 次 Activity 还在跑时，如果执行它的 Worker 挂了：Workflow 这边继续停在那个 `await` 上；Server 等心跳超时或 `start_to_close` 超时，把同一张工单重试，尝试次数加一。正在重试时历史里只有 `ActivityTaskScheduled`，要看 Pending Activities。所有 Worker 都挂了的话，工单留在队列里，等有 Worker 来领。
+
+等 Timer 期间所有 Worker 都挂了，不影响计时。到点后任务在队列里等，Worker 恢复后重放，从超时返回的地方继续。实际醒来的时间可能晚于一小时，需要真实时间时用 `workflow.now()`。
 
 ## 八、重放和确定性
 
@@ -951,15 +1156,36 @@ async def run(self, req: ChangeRequest) -> str:
 
 唯一性的原理（分片路由、分片唯一负责人、条件写入）见锁的笔记，这里讲用法。
 
-### 1. Workflow ID 和 Run ID
+### 1. 类型、Workflow ID、Run ID
 
-| | Workflow ID | Run ID |
+| 名字 | 代码里是什么 | 同时能有几个 |
 | --- | --- | --- |
-| 谁定 | 启动时指定 | Server 生成的 UUID |
-| 含义 | 业务上的「这件事」 | 这件事的某一次运行，各有独立的历史 |
-| 关系 | 结束后重新启动、continue-as-new、reset 都会产生新的 Run | |
+| Workflow 类型 | `@workflow.defn` 的类，例如 `HostPatrolWorkflow` | 这个类型的 Execution 数量不限 |
+| Workflow ID | 启动时传入的字符串，例如 `id="host-patrol-A"` | 同一时刻最多一个 Run 在运行。已结束的 Run 在保留期内还能查到 |
+| Run ID | Server 生成的 UUID | 每次执行一个。重新启动、continue-as-new、reset 都是新的 Run ID |
 
-不带 Run ID 时操作的是最新的 Run：`client.get_workflow_handle("change-12345")`。
+对照 Jenkins：Jenkinsfile 是 Workflow 类型；为某台服务建的那条 pipeline 是 Workflow ID；这条 pipeline 的第 1 次、第 2 次构建是 Run ID。有两处不一样：没有正在运行或仍在保留期内的 Run 时，Server 上并不存在这个 Workflow ID 这份配置；同一个 Workflow ID 不能同时跑两次。
+
+```python
+await client.start_workflow(HostPatrolWorkflow.run, "A", id="host-patrol-A", task_queue="patrol")
+await client.start_workflow(HostPatrolWorkflow.run, "B", id="host-patrol-B", task_queue="patrol")
+# host-patrol-A 还在运行时再启动一次：WorkflowAlreadyStartedError
+```
+
+不带 Run ID 时，操作的是最新的 Run：`client.get_workflow_handle("change-12345")`。
+
+Execution 都是某一次调用产生的，Server 不会自己冒出一个来：
+
+| 触发方式 | 谁触发 | 例子 |
+| --- | --- | --- |
+| `start_workflow`、signal-with-start、update-with-start | Client | 派发器用 `run_id` 启动 |
+| Schedule | Server 到点启动。调度本身由 Client 创建一次 | 每小时一份报表 |
+| 子 Workflow | 父 Workflow | 每台主机一个子流程 |
+| continue-as-new | Workflow 自己 | 结束当前 Run，用新 Run 接着跑 |
+| reset | 人，通过命令行或 Web UI | 修好之后从某个事件重新执行 |
+| Workflow 级重试 | Server | 失败后自动开新 Run。默认关闭 |
+
+常驻循环、按实体懒启动、Schedule 三种写法见第十三节。本项目目前每次调用 Agent 用一个新的 `run_id`，跑完即结束。
 
 ### 2. 业务唯一键做 ID，启动天然幂等
 
@@ -987,7 +1213,7 @@ Client 不确定上次是否成功时，用同一个 ID 重发即可。ID 用随
 
 ### 4. signal-with-start 和资源级互斥
 
-`start_workflow(..., start_signal="...", start_signal_args=[...])`：不存在就创建并送入 Signal，存在就只发 Signal，是一个原子操作，详见 Signal 一节。
+`start_workflow(..., start_signal="...", start_signal_args=[...])`：不存在就创建并送入这条 Signal，存在就只把 Signal 送给正在运行的那个。一次请求完成，见第十二节。
 
 资源级互斥的常见做法：每台主机一个专门排队的 Workflow，ID 是主机名（如 `host-lock-db-01`），变更用 signal-with-start 发「申请」，它每次放行一个，用完发「释放」。同一个 ID 同时只有一个执行，这个排队 Workflow 在集群里天然唯一。
 
@@ -997,7 +1223,256 @@ Client 不确定上次是否成功时，用同一个 ID 重发即可。ID 用随
 - 唯一性的范围是一个 namespace；
 - 不放敏感信息，ID 会出现在 UI、日志和命令行输出里。
 
-## 十二、一次执行在组件之间怎么流转
+## 十二、Signal、Query 和 Update
+
+运行中的 Workflow 有三种交互。第三节 `confirm_shipped` 就是 Signal。
+
+| | Signal | Query | Update |
+| --- | --- | --- | --- |
+| 做什么 | 通知一件事已经发生 | 读当前状态 | 修改状态，并拿到结果 |
+| 进不进历史 | 进。Server 先记下，再交给 Workflow | 不进 | 验证通过之后才进 |
+| Worker 不在线 | 照样收下，恢复后处理 | 调用失败 | 调用方等到超时 |
+| 返回值 | 没有。Server 收下即返回 | 有 | 有，也可以当场拒绝 |
+| 来早了 | 先存着，代码走到 `wait_condition` 时直接用 | | 由验证函数决定拒不拒绝 |
+
+```python
+@workflow.signal
+def approve(self, approval: Approval) -> None:
+    self.approval = approval
+
+@workflow.query
+def stage(self) -> str:
+    return self.stage
+
+@workflow.update
+def approve_now(self, approval: Approval) -> str:
+    self.approval = approval
+    return "accepted"
+
+@approve_now.validator
+def validate_approve_now(self, approval: Approval) -> None:
+    if self.stage != "waiting_approval":
+        raise ValueError(f"当前阶段是 {self.stage}")
+```
+
+```python
+await handle.signal(ChangeWorkflow.approve, approval)
+stage = await handle.query(ChangeWorkflow.stage)
+result = await handle.execute_update(ChangeWorkflow.approve_now, approval)
+```
+
+Query 不能修改状态。Update 的验证函数在写入历史之前执行，抛出异常则这次 Update 被拒绝，历史里不会留下「已接受」。
+
+### 1. 什么时候用 Signal
+
+| 问题 | 用 Signal | 用 Update |
+| --- | --- | --- |
+| 发送方要不要立刻知道结果 | 不要，送到即可 | 要，页面上要显示成功或失败 |
+| Worker 全挂了，还要不要收下 | 要 | 可以让调用方超时 |
+| 发送方是谁 | 外部系统、另一个 Workflow | 正在等反馈的人 |
+
+常见的 Signal 场景：
+
+- 外部回调和事件。Webhook 要在几秒内返回，不能等 Workflow 处理完。告警、消息队列里的消息也一样。
+- 通知「某件事已经发生」。货已发出、外部审批系统已经批准。事情已经发生了，拒绝没有意义；Workflow 还没走到那一步，就先存着。
+- Workflow 之间通信。一个 Workflow 可以给另一个发 Signal。需要带回结果时，在 Activity 里用 Client 发 Update。
+- 把高频事件汇到一个 Execution 里，攒一批再处理。
+
+审批人在页面上点「批准」，用 Update：阶段不对可以当场拒绝。公司的变更系统审批通过后回调 Webhook，用 Signal：记下就返回。
+
+### 2. signal-with-start
+
+两条告警几乎同时到达、由两个进程分别处理时，下面这种先查再创建会丢第二条：
+
+```python
+async def on_alert(alert):
+    handle = client.get_workflow_handle(f"host-patrol-{alert.host}")
+    try:
+        await handle.signal(HostPatrolWorkflow.new_alert, alert)   # Server 说不存在
+    except RPCError:
+        await client.start_workflow(                              # 这期间另一个进程也来创建
+            HostPatrolWorkflow.run, alert,
+            id=f"host-patrol-{alert.host}", task_queue="patrol")
+```
+
+检查和创建中间隔着一次网络往返。另一个进程可以在这段时间里做同样的检查，后创建的那个会收到 `WorkflowAlreadyStartedError`，它带上的告警没有送进去。`await` 是协程交出去的地方，不是锁。`asyncio.Lock` 只在一个进程里有效，管不到另一台机器上的副本。
+
+signal-with-start 是 Server 的一个 API，不用自己实现。Python SDK 就是 `start_workflow` 的两个参数：
+
+```python
+await client.start_workflow(
+    HostPatrolWorkflow.run,
+    alert.host,
+    id=f"host-patrol-{alert.host}",
+    task_queue="patrol",
+    id_conflict_policy=WorkflowIDConflictPolicy.USE_EXISTING,
+    start_signal="new_alert",
+    start_signal_args=[alert],
+)
+```
+
+同一次请求里完成「没有就创建，并且带上这条 Signal；已经在跑就只追加 Signal」。两个请求都会成功，两条告警都在历史里，按到达顺序排列。同一台主机的告警由这一个 Execution 按顺序处理，不同主机是不同的 Workflow ID，彼此并行。
+
+竞态的其他处理办法（锁、条件更新、单一写入者）放在待写的锁笔记里。同一个 Workflow ID 同时只有一个 Run，用的就是单一写入者。
+
+### 3. Workflow 之间发 Signal
+
+```python
+handle = workflow.get_external_workflow_handle_for(
+    HostLockWorkflow.run, f"host-lock-{host}")
+await handle.signal(HostLockWorkflow.release, change_id)
+```
+
+发送方的历史里会记下「已发起」，接收方的历史里会记下这条 Signal。只能发给还没结束的 Execution。
+
+## 十三、定时器、子 Workflow、continue-as-new
+
+### 1. 定时器
+
+`await asyncio.sleep(...)` 和 `await workflow.sleep(...)` 在 Workflow 里都是 Server 上的 Timer。`wait_condition` 的 `timeout` 也是。到点后 Server 写入 `TimerFired`，再派一个 Workflow 任务。等待期间不占 Worker。
+
+业务截止时间放在 Workflow 里用定时器表达。第九节说过，不建议用 Workflow 的执行总时长做业务期限，那个超时不会进到收尾代码。
+
+```python
+try:
+    await workflow.wait_condition(lambda: self.approval is not None, timeout=timedelta(days=3))
+except asyncio.TimeoutError:
+    await workflow.execute_activity(close_ticket, args=[change_id, "expired"], ...)
+```
+
+### 2. 子 Workflow
+
+子 Workflow 是另一个 Execution，有自己的历史和重试。父 Execution 的历史里只保留「启动了谁、结果是什么」。适合按实体拆开，例如一次变更里每台主机一个子流程。
+
+```python
+await workflow.execute_child_workflow(
+    UpgradeHostWorkflow.run,
+    host,
+    id=f"{workflow.info().workflow_id}-{host}",
+)
+```
+
+不指定 ID 时，SDK 会生成确定性的 ID。自己指定时用父 Workflow ID 加业务键。`workflow.uuid4()` 在重放时是稳定的；普通 `uuid.uuid4()` 不行。
+
+父 Execution 结束时，子 Execution 怎么处理由 `parent_close_policy` 决定，默认是终止：
+
+| 策略 | 父 Execution 结束之后 |
+| --- | --- |
+| `ParentClosePolicy.TERMINATE` | 终止子 Execution。默认 |
+| `ParentClosePolicy.REQUEST_CANCEL` | 请求取消，子 Workflow 可以走自己的收尾 |
+| `ParentClosePolicy.ABANDON` | 子 Execution 继续跑 |
+
+continue-as-new 会结束当前 Run。默认策略下，还没完成的子 Workflow 会被终止。要等它们结束，再 continue-as-new。
+
+### 3. continue-as-new
+
+历史会一直增长的 Execution，在建议截断时结束当前 Run，用一份显式的状态开启新 Run。Workflow ID 不变，Run ID 是新的。
+
+```python
+if workflow.info().is_continue_as_new_suggested():
+    await workflow.wait_condition(workflow.all_handlers_finished)
+    workflow.continue_as_new(state)
+```
+
+`continue_as_new` 会结束当前 Run，它后面的代码不再执行。`all_handlers_finished` 用来先处理完已经收到、还没跑完的 Signal 和 Update。
+
+旧 Run 的状态是 `ContinuedAsNew`，历史保留到 namespace 的保留期，Web UI 里可以沿 Run 链往前翻。指定 Run 时：
+
+```bash
+temporal workflow show --workflow-id inspection-loop --run-id <旧的 Run ID>
+```
+
+恢复只重放当前这个 Run。新 Run 的第一条 `WorkflowExecutionStarted` 里带着传过去的 `state`，重放从这里开始。旧 Run 已经结束，不会为了恢复再重放。所以继续运行还要用到的信息，都要放进 `state`。
+
+旧 Run 如果是以失败结束的，它没有执行 continue-as-new，也就没有下一个 Run。那是一次普通的失败：看历史、修代码，再用 reset 从某个事件重来，或者重新启动。
+
+需要永久保留的业务记录写在自己的数据库里。Temporal 的历史，包括已经 continue-as-new 的 Run，都只保留到 namespace 的保留期。
+
+它主要用来截断历史。附带一个效果：新 Run 的历史是空的，可以改由新版本的 Worker 接着跑，不用再兼容旧历史。版本升级一节再写。
+
+### 4. 一直运行的流程怎么启动
+
+也是某一次调用启动的，之后自己跑下去。按要不要在两轮之间保留状态来选：
+
+| 做法 | 适合 | 怎么启动 |
+| --- | --- | --- |
+| signal-with-start | 每个实体一个，由事件驱动，例如每台主机的告警 | 第一次事件到达时创建，之后都是 Signal |
+| 循环，加上 continue-as-new | 全局一个，两轮之间要保留状态，或者要接收 Signal | 部署时按固定 Workflow ID 启动一次 |
+| Schedule | 每一轮互不相关，例如每小时一份报表 | 创建一次调度，到点由 Server 启动一个短命的 Execution |
+
+循环的写法：
+
+```python
+@dataclass
+class LoopState:
+    rounds: int = 0
+
+@workflow.defn
+class InspectionLoopWorkflow:
+    def __init__(self) -> None:
+        self.stop = False
+
+    @workflow.signal
+    def request_stop(self) -> None:
+        self.stop = True
+
+    @workflow.run
+    async def run(self, state: LoopState) -> None:
+        while not self.stop:
+            await workflow.execute_activity(
+                inspect_all, start_to_close_timeout=timedelta(minutes=10))
+            state.rounds += 1
+            try:
+                await workflow.wait_condition(lambda: self.stop, timeout=timedelta(hours=1))
+            except asyncio.TimeoutError:
+                pass
+            if workflow.info().is_continue_as_new_suggested():
+                workflow.continue_as_new(state)
+```
+
+部署脚本每次发布都可以执行。固定 ID 加上 `USE_EXISTING`：第一次创建，以后发现已经在跑就返回现有的那个。
+
+```python
+await client.start_workflow(
+    InspectionLoopWorkflow.run,
+    LoopState(),
+    id="inspection-loop",
+    task_queue="patrol",
+    id_conflict_policy=WorkflowIDConflictPolicy.USE_EXISTING,
+)
+```
+
+`while` 不会占着 Worker。每一轮停在 `await` 上就把 Workflow 任务交回去了。那一小时是 Server 上的 Timer。
+
+每一轮互不相关时，用 Schedule，不用自己写循环：
+
+```python
+await client.create_schedule(
+    "hourly-inspection",
+    Schedule(
+        action=ScheduleActionStartWorkflow(
+            InspectionWorkflow.run,
+            id="hourly-inspection",
+            task_queue="patrol",
+        ),
+        spec=ScheduleSpec(intervals=[ScheduleIntervalSpec(every=timedelta(hours=1))]),
+    ),
+)
+```
+
+每次启动的 Workflow ID 会在给定的 ID 后面加上这次的计划时间，所以不会和上一次冲突。上一轮还没跑完时怎么处理，由 overlap policy 决定，默认是跳过这一次。Web UI 里可以暂停调度，也可以立刻触发一次。
+
+### 5. 等待期间 Worker 挂了
+
+| 在等什么 | 谁挂了 | 结果 |
+| --- | --- | --- |
+| Timer、`wait_condition` | 全部 Worker | Timer 照样到点，任务在队列里等。恢复后重放，从返回处继续。醒来可能晚于预定时间 |
+| Activity | 正在执行它的 Worker | 心跳超时或 `start_to_close` 之后，同一张工单重试。Workflow 一直停在那个 `await` 上，直到最终成功或最终失败 |
+| Workflow 和 Activity 在同一个进程里 | 这个进程 | 两边分开恢复。Workflow 任务大约 10 秒没人领，就转到别的 Worker 重放。Activity 要等心跳或 `start_to_close` |
+
+执行时间长的 Activity 要配心跳超时，否则要等满 `start_to_close` 才知道执行者已经不在了。配置见第九节。
+
+## 十四、一次执行在组件之间怎么流转
 
 ```mermaid
 sequenceDiagram
@@ -1026,7 +1501,7 @@ sequenceDiagram
     W->>W: 从 await 处继续，执行到下一个 Activity
 ```
 
-## 十三、看图时要抓住的五点
+## 十五、看图时要抓住的五点
 
 1. **Temporal Server 从不运行业务代码。** 它只保存状态、派发任务。调接口、写数据库都发生在 Worker 里。连接方向也是 Worker 主动去拉任务，Temporal 不会反向连进 Worker，所以 Worker 只需要放行对外的连接。
 2. **两种任务：**
@@ -1036,7 +1511,7 @@ sequenceDiagram
 4. **平时不需要重放。** Worker 会在内存里缓存执行到一半的 Workflow（sticky 缓存），后续的 Workflow Task 优先交给同一个 Worker，直接从 `await` 处继续。只有换了 Worker（崩溃、扩缩容、缓存被淘汰）才从头重放。
 5. **版本隔离可以靠 task queue。** v2 和 v1 监听不同的队列：新任务只派给新版本，正在执行的旧任务由旧版本 Worker 跑完。不会出现「旧任务的历史拿新代码重放、对不上」的问题。
 
-## 十四、代价和约束
+## 十六、代价和约束
 
 | 约束 | 说明 |
 | --- | --- |
@@ -1046,16 +1521,13 @@ sequenceDiagram
 | 敏感数据 | 历史里会保存 Activity 的输入输出，需要配置 Payload Codec 加密 |
 | 版本升级 | 修改 Workflow 逻辑时，要保证正在运行的旧任务还能正确重放：用新的 task queue，或者用 SDK 的版本标记（patching） |
 
-## 十五、待学习
+## 十七、待学习
 
-- Signal、Query、Update 三种和运行中 Workflow 交互的方式，以及各自的适用场景
-- 定时器、子 Workflow、continue-as-new
-- 版本升级：task queue 隔离与 patching 的对比
-- Schedules（定时启动 Workflow）
-- 测试：时间跳跃测试环境、重放测试
+- 版本升级：task queue 隔离与 patching，以及失败后的补偿
+- 测试：时间跳跃的测试环境。用历史做重放测试的写法见第八节
 - Payload Codec 与 Codec Server
 - Worker 调优：并发数、缓存大小
 
-## 十六、在本项目中的使用
+## 十八、在本项目中的使用
 
-待补充。
+组件怎么连，见第五节「业务侧全图」。受理、outbox、状态投影这些业务规则，讨论到业务时再写。
